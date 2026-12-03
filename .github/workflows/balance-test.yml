@@ -2,6 +2,16 @@ name: Bug Away balancing
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Start mode
+        default: endless
+        type: choice
+        options: [endless, story]
+      strategy:
+        description: Prestige and research strategy
+        default: balanced
+        type: choice
+        options: [balanced, frequent, patient]
       runs:
         description: Seeds per profile (1 to 10)
         default: '1'
@@ -25,13 +35,15 @@ jobs:
           node-version: '22'
       - name: Run actual game engine
         env:
+          MODE: ${{ inputs.mode }}
+          STRATEGY: ${{ inputs.strategy }}
           RUNS: ${{ inputs.runs }}
           PROFILE: ${{ matrix.profile }}
           PREMIUM: ${{ matrix.premium }}
         run: |
           mkdir -p results
           for seed in $(seq 1 "$RUNS"); do
-            node balance-bot.js index.html 1440000 "$PROFILE" "$PREMIUM" "$seed" > "results/$PROFILE-$PREMIUM-$seed.json"
+            node balance-bot.js index.html 1440000 "$PROFILE" "$PREMIUM" "$seed" "$MODE" "$STRATEGY" > "results/$PROFILE-$PREMIUM-$seed.json"
           done
       - uses: actions/upload-artifact@v4
         if: always()
