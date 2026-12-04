@@ -179,7 +179,7 @@ jobs:
                 'teamID' => team,
                 'provisioningProfiles' => {app_id => profile},
                 'manageAppVersionAndBuildNumber' => false,
-                'testFlightInternalTestingOnly' => true
+                'testFlightInternalTestingOnly' => false
               }, export_options)
               sh('plutil', '-lint', export_options)
               sh('xcodebuild', '-exportArchive', '-archivePath', archive,
