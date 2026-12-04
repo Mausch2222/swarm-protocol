@@ -15,6 +15,10 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: macos-15-intel
     timeout-minutes: 60
+    env:
+      FASTLANE_SKIP_UPDATE_CHECK: '1'
+      FASTLANE_OPT_OUT_USAGE: '1'
+      FASTLANE_DISABLE_COLORS: '1'
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,6 +26,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '3.3'
+
+      - name: Set native build directory
+        shell: bash
+        run: echo "NATIVE_DIR=$RUNNER_TEMP/bugaway-native" >> "$GITHUB_ENV"
 
       - name: Select Xcode 26.3
         shell: bash
@@ -40,16 +51,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/bugaway-native/www"
-          cp index.html icon-192.png icon-512.png manifest.webmanifest sw.js "$RUNNER_TEMP/bugaway-native/www/"
-          cd "$RUNNER_TEMP/bugaway-native"
+          mkdir -p "$NATIVE_DIR/www"
+          cp index.html icon-192.png icon-512.png manifest.webmanifest sw.js "$NATIVE_DIR/www/"
+          cd "$NATIVE_DIR"
           npm init -y
           npm install --save-exact @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
           npx cap init 'Bug Away' com.bugaway.idleadventure --web-dir www
           npx cap add ios
           npx cap sync ios
-
-          # Use the existing game icon for the native app.
           ICON_DIR=ios/App/App/Assets.xcassets/AppIcon.appiconset
           test -d "$ICON_DIR"
           sips -z 1024 1024 www/icon-512.png --out "$ICON_DIR/AppIcon-1024.png"
@@ -57,70 +66,159 @@ jobs:
           {"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
           JSON
 
-      - name: Archive and upload internal TestFlight build
+      - name: Install Fastlane
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$NATIVE_DIR"
+          cat > Gemfile <<'RUBY'
+          source 'https://rubygems.org'
+          gem 'fastlane', '~> 2.0'
+          RUBY
+          bundle install
+
+      - name: Prepare Fastlane signing workflow
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$NATIVE_DIR/fastlane"
+          cat > "$NATIVE_DIR/fastlane/Fastfile" <<'RUBY'
+          require 'base64'
+          require 'xcodeproj'
+          require 'open3'
+
+          default_platform(:ios)
+          platform :ios do
+            lane :internal_beta do
+              app_id = 'com.bugaway.idleadventure'
+              team = ENV.fetch('APPLE_TEAM_ID')
+              root = ENV.fetch('NATIVE_DIR')
+              key_path = ENV.fetch('ASC_KEY_PATH')
+              setup_ci(force: true, timeout: 3600)
+              api_key = app_store_connect_api_key(
+                key_id: ENV.fetch('ASC_KEY_ID'),
+                issuer_id: ENV.fetch('ASC_ISSUER_ID'),
+                key_filepath: key_path,
+                duration: 1200,
+                in_house: false
+              )
+
+              # First run may create a certificate/profile. Never revoke existing certificates.
+              # Subsequent runs reuse the encrypted signing assets when valid.
+              auth = Base64.strict_encode64('Mausch2222:' + ENV.fetch('MATCH_GIT_TOKEN'))
+              puts "::add-mask::#{auth}"
+              ENV['MATCH_READONLY'] = 'false'
+              match(
+                type: 'appstore',
+                app_identifier: [app_id],
+                team_id: team,
+                api_key: api_key,
+                storage_mode: 'git',
+                git_url: 'https://github.com/Mausch2222/ios-certificates.git',
+                git_branch: 'main',
+                git_basic_authorization: auth,
+                git_full_name: 'Bug Away CI',
+                git_user_email: '41898282+github-actions[bot]@users.noreply.github.com',
+                generate_apple_certs: true,
+                readonly: false
+              )
+              profile = ENV.fetch("sigh_#{app_id}_appstore_profile-name")
+              UI.user_error!('Match did not supply a provisioning profile name') if profile.empty?
+              UI.message("Using App Store profile: #{profile}")
+              ids, status = Open3.capture2e('security', 'find-identity', '-v', '-p', 'codesigning')
+              UI.user_error!('Apple Distribution signing identity not found in keychain') unless status.success? && ids.include?('Apple Distribution:')
+
+              # Set manual signing on the app target only; do not assign the app profile to Pods.
+              project_path = File.join(root, 'ios/App/App.xcodeproj')
+              project = Xcodeproj::Project.open(project_path)
+              target = project.targets.find { |t| t.name == 'App' && t.product_type == 'com.apple.product-type.application' }
+              UI.user_error!('Capacitor App target not found') unless target
+              target.build_configurations.each do |config|
+                next unless config.name == 'Release'
+                bs = config.build_settings
+                bs.keys.grep(/\A(?:CODE_SIGN_IDENTITY|CODE_SIGN_STYLE|CODE_SIGNING_ALLOWED|CODE_SIGNING_REQUIRED|AD_HOC_CODE_SIGNING_ALLOWED|PROVISIONING_PROFILE(?:_SPECIFIER)?|DEVELOPMENT_TEAM)(?:\[|\z)/).each { |k| bs.delete(k) }
+                bs['CODE_SIGN_STYLE'] = 'Manual'
+                bs['CODE_SIGN_IDENTITY'] = 'Apple Distribution'
+                bs['CODE_SIGN_IDENTITY[sdk=iphoneos*]'] = 'Apple Distribution'
+                bs['CODE_SIGNING_ALLOWED'] = 'YES'
+                bs['CODE_SIGNING_REQUIRED'] = 'YES'
+                bs['DEVELOPMENT_TEAM'] = team
+                bs['PROVISIONING_PROFILE_SPECIFIER'] = profile
+                bs['PRODUCT_BUNDLE_IDENTIFIER'] = app_id
+                bs['MARKETING_VERSION'] = '1.0.0'
+                bs['CURRENT_PROJECT_VERSION'] = "#{ENV.fetch('GITHUB_RUN_NUMBER')}.#{ENV.fetch('GITHUB_RUN_ATTEMPT')}"
+              end
+              attrs = project.root_object.attributes['TargetAttributes'] ||= {}
+              app_attrs = attrs[target.uuid] ||= {}
+              app_attrs['ProvisioningStyle'] = 'Manual'
+              app_attrs['DevelopmentTeam'] = team
+              project.save
+
+              # CocoaPods embeds and signs its dynamic frameworks using the app identity.
+              workspace = File.join(root, 'ios/App/App.xcworkspace')
+              project_args = File.directory?(workspace) ? ['-workspace', workspace] : ['-project', project_path]
+              archive = File.join(ENV.fetch('RUNNER_TEMP'), 'BugAway.xcarchive')
+              sh('xcodebuild', *project_args, '-scheme', 'App', '-configuration', 'Release',
+                '-destination', 'generic/platform=iOS', '-archivePath', archive, 'archive')
+
+              app = File.join(archive, 'Products/Applications/App.app')
+              UI.user_error!('Archived app not found') unless File.directory?(app)
+              sh('codesign', '--verify', '--deep', '--strict', '--verbose=2', app)
+              [app, *Dir.glob(File.join(app, 'Frameworks/*.framework'))].each do |item|
+                details, result = Open3.capture2e('codesign', '-dv', '--verbose=4', item)
+                UI.user_error!("Invalid distribution signature: #{File.basename(item)}") unless result.success? && details.include?('Authority=Apple Distribution:') && details.include?("TeamIdentifier=#{team}")
+                UI.message("Verified distribution signature: #{File.basename(item)}")
+              end
+
+              export_options = File.join(ENV.fetch('RUNNER_TEMP'), 'BugAwayExportOptions.plist')
+              Xcodeproj::Plist.write_to_path({
+                'method' => 'app-store-connect',
+                'destination' => 'upload',
+                'signingStyle' => 'manual',
+                'signingCertificate' => 'Apple Distribution',
+                'teamID' => team,
+                'provisioningProfiles' => {app_id => profile},
+                'manageAppVersionAndBuildNumber' => false,
+                'testFlightInternalTestingOnly' => true
+              }, export_options)
+              sh('plutil', '-lint', export_options)
+              sh('xcodebuild', '-exportArchive', '-archivePath', archive,
+                '-exportPath', File.join(ENV.fetch('RUNNER_TEMP'), 'BugAwayExport'),
+                '-exportOptionsPlist', export_options, '-allowProvisioningUpdates',
+                '-authenticationKeyPath', key_path, '-authenticationKeyID', ENV.fetch('ASC_KEY_ID'),
+                '-authenticationKeyIssuerID', ENV.fetch('ASC_ISSUER_ID'))
+              UI.success('Upload completed. Check App Store Connect > TestFlight for processing.')
+            end
+          end
+          RUBY
+          ruby -c "$NATIVE_DIR/fastlane/Fastfile"
+
+      - name: Match distribution signing and TestFlight upload
         shell: bash
         env:
           ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MATCH_GIT_TOKEN: ${{ secrets.MATCH_GIT_TOKEN }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
         run: |
           set -euo pipefail
-          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY APPLE_TEAM_ID; do
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY APPLE_TEAM_ID MATCH_GIT_TOKEN MATCH_PASSWORD; do
             if [ -z "${!name}" ]; then
-              echo "Missing GitHub secret for $name"
+              echo "Missing required GitHub secret: $name"
               exit 1
             fi
           done
           umask 077
           KEY_DIR=$(mktemp -d "$RUNNER_TEMP/asc-key.XXXXXX")
           trap 'rm -rf "$KEY_DIR"' EXIT
-          KEY_PATH="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
-          printf '%s\n' "$ASC_PRIVATE_KEY" | tr -d '\r' > "$KEY_PATH"
+          export ASC_KEY_PATH="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s\n' "$ASC_PRIVATE_KEY" | tr -d '\r' > "$ASC_KEY_PATH"
           unset ASC_PRIVATE_KEY
-          if ! openssl pkey -in "$KEY_PATH" -check -noout >/dev/null 2>&1; then
-            echo 'The private key secret is not a valid private key. Paste the complete .p8 file into the secret.'
+          if ! openssl pkey -in "$ASC_KEY_PATH" -check -noout >/dev/null 2>&1; then
+            echo 'Invalid private key: paste the full .p8 content into APP_STORE_CONNECT_PRIVATE_KEY.'
             exit 1
           fi
-
-          cd "$RUNNER_TEMP/bugaway-native"
-          if [ -d ios/App/App.xcworkspace ]; then
-            PROJECT=(-workspace ios/App/App.xcworkspace)
-          else
-            PROJECT=(-project ios/App/App.xcodeproj)
-          fi
-          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
-          ARCHIVE="$RUNNER_TEMP/BugAway.xcarchive"
-          BUILD_NUMBER="${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
-          # Local ad-hoc archive (no development profile required); Apple signs at export.
-          xcodebuild "${PROJECT[@]}" \
-            -scheme App \
-            -configuration Release \
-            -destination 'generic/platform=iOS' \
-            -archivePath "$ARCHIVE" \
-            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
-            CODE_SIGN_STYLE=Automatic \
-            CODE_SIGNING_ALLOWED=YES \
-            CODE_SIGN_IDENTITY=- \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            CODE_SIGN_IDENTITY=- \
-            AD_HOC_CODE_SIGNING_ALLOWED=YES \
-            MARKETING_VERSION=1.0.0 \
-            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            archive
-
-          echo "Archive completed; starting Apple distribution signing and upload."
-          EXPORT_OPTIONS="$RUNNER_TEMP/ExportOptions.plist"
-          /usr/libexec/PlistBuddy -c 'Add :method string app-store-connect' "$EXPORT_OPTIONS"
-          /usr/libexec/PlistBuddy -c 'Add :destination string upload' "$EXPORT_OPTIONS"
-          /usr/libexec/PlistBuddy -c 'Add :signingStyle string automatic' "$EXPORT_OPTIONS"
-          /usr/libexec/PlistBuddy -c "Add :teamID string $APPLE_TEAM_ID" "$EXPORT_OPTIONS"
-          /usr/libexec/PlistBuddy -c 'Add :manageAppVersionAndBuildNumber bool false' "$EXPORT_OPTIONS"
-          /usr/libexec/PlistBuddy -c 'Add :testFlightInternalTestingOnly bool true' "$EXPORT_OPTIONS"
-          plutil -lint "$EXPORT_OPTIONS"
-          xcodebuild -exportArchive \
-            -archivePath "$ARCHIVE" \
-            -exportPath "$RUNNER_TEMP/BugAwayExport" \
-            -exportOptionsPlist "$EXPORT_OPTIONS" \
-            "${AUTH[@]}"
-          echo 'Upload command completed. Check App Store Connect > TestFlight for processing status.'
+          cd "$NATIVE_DIR"
+          bundle exec fastlane ios internal_beta
