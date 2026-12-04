@@ -1,0 +1,47 @@
+name: Bug Away - Longtest Welle 250
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [passive, mixed, active]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare Testbot 1.4
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+          let code = fs.readFileSync('balance-bot.js', 'utf8');
+          function replaceOnce(oldText, newText) {
+            if (code.split(oldText).length !== 2) {
+              throw Error('Unexpected Testbot source: ' + oldText);
+            }
+            code = code.replace(oldText, newText);
+          }
+          replaceOnce('botVersion:"1.3"', 'botVersion:"1.4"');
+          replaceOnce('let ramHits=0,', 'let milestones={},ramHits=0,');
+          replaceOnce('if(s.voidBest>=100)break;', 'if(s.endless&&s.voidBest>0&&s.voidBest%10===0&&!milestones[s.voidBest])milestones[s.voidBest]={seconds:s.time,resets:s.resets,replaySeconds,voidLevels:[...s.voidLevels],damage:stats().d};if(s.voidBest>=250)break;');
+          replaceOnce('return {ramHits,overdriveFull,', 'return {targetWave:250,milestones,stopReason:s.voidBest>=250?"target_reached":"time_limit",ramHits,overdriveFull,');
+          fs.writeFileSync('balance-bot-1.4.js', code);
+          NODE
+          node --check balance-bot-1.4.js
+      - name: Run long simulation
+        env:
+          PROFILE: ${{ matrix.profile }}
+        run: |
+          mkdir -p results
+          node balance-bot-1.4.js index.html 10800000 "$PROFILE" true 1 endless balanced > "results/$PROFILE-premium-250.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: longtest-${{ matrix.profile }}-premium
+          path: results/
