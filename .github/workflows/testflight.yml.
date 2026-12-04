@@ -1,0 +1,120 @@
+name: Bug Away - TestFlight
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bug-away-testflight
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Select Xcode 26.3
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -d /Applications/Xcode_26.3.app ]; then
+            echo 'Xcode 26.3 is unavailable on this runner.'
+            ls -d /Applications/Xcode*.app
+            exit 1
+          fi
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Prepare Capacitor iOS app
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bugaway-native/www"
+          cp index.html icon-192.png icon-512.png manifest.webmanifest sw.js "$RUNNER_TEMP/bugaway-native/www/"
+          cd "$RUNNER_TEMP/bugaway-native"
+          npm init -y
+          npm install --save-exact @capacitor/core@7 @capacitor/cli@7 @capacitor/ios@7
+          npx cap init 'Bug Away' com.bugaway.idleadventure --web-dir www
+          npx cap add ios
+          npx cap sync ios
+
+          # Use the existing game icon for the native app.
+          ICON_DIR=ios/App/App/Assets.xcassets/AppIcon.appiconset
+          test -d "$ICON_DIR"
+          sips -z 1024 1024 www/icon-512.png --out "$ICON_DIR/AppIcon-1024.png"
+          cat > "$ICON_DIR/Contents.json" <<'JSON'
+          {"images":[{"filename":"AppIcon-1024.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"author":"xcode","version":1}}
+          JSON
+
+      - name: Archive and upload internal TestFlight build
+        shell: bash
+        env:
+          ASC_KEY_ID: ${{ secrets.APP_STORE_CONNECT_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for name in ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY APPLE_TEAM_ID; do
+            if [ -z "${!name}" ]; then
+              echo "Missing GitHub secret for $name"
+              exit 1
+            fi
+          done
+          umask 077
+          KEY_DIR=$(mktemp -d "$RUNNER_TEMP/asc-key.XXXXXX")
+          trap 'rm -rf "$KEY_DIR"' EXIT
+          KEY_PATH="$KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          printf '%s\n' "$ASC_PRIVATE_KEY" | tr -d '\r' > "$KEY_PATH"
+          unset ASC_PRIVATE_KEY
+          if ! openssl pkey -in "$KEY_PATH" -check -noout >/dev/null 2>&1; then
+            echo 'The private key secret is not a valid private key. Paste the complete .p8 file into the secret.'
+            exit 1
+          fi
+
+          cd "$RUNNER_TEMP/bugaway-native"
+          if [ -d ios/App/App.xcworkspace ]; then
+            PROJECT=(-workspace ios/App/App.xcworkspace)
+          else
+            PROJECT=(-project ios/App/App.xcodeproj)
+          fi
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY_PATH" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          ARCHIVE="$RUNNER_TEMP/BugAway.xcarchive"
+          BUILD_NUMBER="${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT}"
+          xcodebuild "${PROJECT[@]}" \
+            -scheme App \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$ARCHIVE" \
+            "${AUTH[@]}" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            MARKETING_VERSION=1.0.0 \
+            CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            archive
+
+          EXPORT_OPTIONS="$RUNNER_TEMP/ExportOptions.plist"
+          /usr/libexec/PlistBuddy -c 'Add :method string app-store-connect' "$EXPORT_OPTIONS"
+          /usr/libexec/PlistBuddy -c 'Add :destination string upload' "$EXPORT_OPTIONS"
+          /usr/libexec/PlistBuddy -c 'Add :signingStyle string automatic' "$EXPORT_OPTIONS"
+          /usr/libexec/PlistBuddy -c "Add :teamID string $APPLE_TEAM_ID" "$EXPORT_OPTIONS"
+          /usr/libexec/PlistBuddy -c 'Add :manageAppVersionAndBuildNumber bool false' "$EXPORT_OPTIONS"
+          /usr/libexec/PlistBuddy -c 'Add :testFlightInternalTestingOnly bool true' "$EXPORT_OPTIONS"
+          plutil -lint "$EXPORT_OPTIONS"
+          xcodebuild -exportArchive \
+            -archivePath "$ARCHIVE" \
+            -exportPath "$RUNNER_TEMP/BugAwayExport" \
+            -exportOptionsPlist "$EXPORT_OPTIONS" \
+            "${AUTH[@]}"
+          echo 'Upload command completed. Check App Store Connect > TestFlight for processing status.'
